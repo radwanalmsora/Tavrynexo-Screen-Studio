@@ -1,12 +1,15 @@
 #include <QtWidgets>
 #include <QSvgRenderer>
 #include <functional>
+#include <QPrinter>
+#include <QPrintDialog>
 static int lang = 0; // ar, en, fr, es, ru
 static QString tr5(const char *s) { return QString::fromUtf8(s).split('|').value(lang); }
 static QIcon icon(const char *body) {
     QByteArray svg = QByteArray("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='#5eead4' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'>") + body + "</svg>";
     QPixmap p(64, 64); p.fill(Qt::transparent); QPainter q(&p); QSvgRenderer r(svg); r.render(&q); q.end(); return QIcon(p);
 }
+#include "recorder.h"
 // Full virtual-desktop overlay for region selection
 class Overlay : public QWidget {
     QPixmap shot; QPoint a, b; bool drag = false; std::function<void(QPixmap)> done;
@@ -40,20 +43,23 @@ public:
             QApplication::clipboard()->setText(shot.toImage().pixelColor(c).name()); }
     }
 };
-enum Tool { Select, Pencil, Marker, Blur, Arrow, Text, Number, Rect, Ellipse, Eraser };
+enum Tool { Select, Pencil, Marker, Blur, Arrow, Text, Number, Rect, Ellipse, Eraser, Curve };
 class View : public QGraphicsView {
     QGraphicsItem *cur = nullptr; QPointF a; QPainterPath path;
 public:
     Tool tool = Select; QColor color{"#ff4757"}; int w = 4;
     View() { setRenderHint(QPainter::Antialiasing); setBackgroundBrush(QColor("#11131c")); }
-    void add(QGraphicsItem *i) { i->setFlags(QGraphicsItem::ItemIsMovable | QGraphicsItem::ItemIsSelectable); i->setData(0, true); i->setZValue(1); scene()->addItem(i); }
-    void undo() { if (!scene()) return; for (auto *i : scene()->items(Qt::DescendingOrder)) if (i->data(0).toBool()) { delete i; break; } }
+    QHash<QGraphicsScene*, QList<QGraphicsItem*>> trash;
+    void redo() { if (scene() && !trash[scene()].isEmpty()) scene()->addItem(trash[scene()].takeLast()); }
+    void add(QGraphicsItem *i) { qDeleteAll(trash.take(scene())); i->setFlags(QGraphicsItem::ItemIsMovable | QGraphicsItem::ItemIsSelectable); i->setData(0, true); i->setZValue(1); scene()->addItem(i); }
+    void undo() { if (!scene()) return; for (auto *i : scene()->items(Qt::DescendingOrder)) if (i->data(0).toBool()) { scene()->removeItem(i); trash[scene()] << i; break; } }
     void mousePressEvent(QMouseEvent *e) override {
         if (!scene() || tool == Select || e->button() != Qt::LeftButton) return QGraphicsView::mousePressEvent(e);
         a = mapToScene(e->pos()); QPen pen(color, w, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
         if (tool == Pencil || tool == Marker) { if (tool == Marker) pen = QPen(QColor(255,230,0,100), w*5, Qt::SolidLine, Qt::FlatCap);
             path = QPainterPath(a); auto *i = new QGraphicsPathItem(path); i->setPen(pen); add(i); cur = i; }
         else if (tool == Arrow) { auto *i = new QGraphicsPathItem; i->setPen(pen); i->setBrush(color); add(i); cur = i; }
+        else if (tool == Curve) { auto *i = new QGraphicsPathItem; i->setPen(pen); auto *h = new QGraphicsPolygonItem(i); h->setPen(pen); h->setBrush(color); add(i); cur = i; }
         else if (tool == Rect || tool == Blur) { auto *i = new QGraphicsRectItem(QRectF(a, a)); i->setPen(tool == Blur ? QPen(Qt::white, 1, Qt::DashLine) : pen); add(i); cur = i; }
         else if (tool == Ellipse) { auto *i = new QGraphicsEllipseItem(QRectF(a, a)); i->setPen(pen); add(i); cur = i; }
         else if (tool == Text) { QString s = QInputDialog::getMultiLineText(this, "Tavrynexo", "✎");
@@ -71,6 +77,10 @@ public:
         else if (tool == Arrow) { QLineF l(b, a); double len = 10 + w*3; QPainterPath p(a); p.lineTo(l.pointAt(qMin(1.0, len*.7 / qMax(1.0, l.length()))));
             QLineF s1 = l, s2 = l; s1.setLength(len); s2.setLength(len); s1.setAngle(l.angle()+28); s2.setAngle(l.angle()-28);
             QPolygonF head; head << b << s1.p2() << s2.p2() << b; p.addPolygon(head); static_cast<QGraphicsPathItem*>(cur)->setPath(p); }
+        else if (tool == Curve) { QPointF d = b - a, m = (a + b) / 2 + QPointF(d.y(), -d.x()) * 0.3; QPainterPath p(a); p.quadTo(m, b);
+            QLineF s1(b, m); s1.setLength(10 + w*3); QLineF s2 = s1; s1.setAngle(s1.angle()+28); s2.setAngle(s2.angle()-28);
+            static_cast<QGraphicsPathItem*>(cur)->setPath(p); QPolygonF head; head << b << s1.p2() << s2.p2();
+            static_cast<QGraphicsPolygonItem*>(cur->childItems().first())->setPolygon(head); }
         else if (tool == Ellipse) static_cast<QGraphicsEllipseItem*>(cur)->setRect(QRectF(a, b).normalized());
         else static_cast<QGraphicsRectItem*>(cur)->setRect(QRectF(a, b).normalized());
     }
@@ -119,7 +129,14 @@ public:
         act(top, "لصق|Paste|Coller|Pegar|Вставить", "<path d='M9 4H5v17h14V4h-4M9 2h6v4H9z'/>", [this]{ addShot(QApplication::clipboard()->pixmap()); }, QKeySequence(QKeySequence::Paste));
         act(top, "تراجع|Undo|Annuler|Deshacer|Отменить", "<path d='M9 5L4 10l5 5M4 10h10a6 6 0 010 12'/>", [this]{ view->undo(); }, QKeySequence(QKeySequence::Undo));
         act(top, "حذف اللقطة|Delete shot|Supprimer|Eliminar|Удалить", "<path d='M4 7h16M9 7V4h6v3M6 7l1 14h10l1-14'/>", [this]{ int r = strip->currentRow(); if (r < 0) return;
-            auto *s = scenes.takeAt(r); view->setScene(nullptr); delete strip->takeItem(r); delete s; view->setScene(scenes.value(strip->currentRow())); });
+            auto *s = scenes.takeAt(r); qDeleteAll(view->trash.take(s)); view->setScene(nullptr); delete strip->takeItem(r); delete s; view->setScene(scenes.value(strip->currentRow())); });
+        act(top, "إعادة|Redo|Rétablir|Rehacer|Повторить", "<path d='M15 5l5 5-5 5M20 10H10a6 6 0 000 12'/>", [this]{ view->redo(); }, QKeySequence(QKeySequence::Redo));
+        act(top, "تسجيل فيديو|Record|Filmer|Grabar|Запись", "<rect x='2' y='6' width='14' height='12' rx='2'/><path d='M16 10l6-4v12l-6-4'/>", [this]{ startRecording(this); }, QKeySequence("Ctrl+Shift+R"));
+        act(top, "طباعة|Print|Imprimer|Imprimir|Печать", "<path d='M7 8V3h10v5M7 17H3V8h18v9h-4M7 14h10v7H7z'/>", [this]{ QImage i = output(); if (i.isNull()) return;
+            bool ok; double cm = QInputDialog::getDouble(this, "Tavrynexo", tr5("الهامش (سم)|Margin (cm)|Marge (cm)|Margen (cm)|Поля (см)"), 1, 0, 5, 1, &ok); if (!ok) return;
+            QPrinter pr(QPrinter::HighResolution); pr.setPageMargins(QMarginsF(cm*10, cm*10, cm*10, cm*10), QPageLayout::Millimeter);
+            QPrintDialog dlg(&pr, this); if (dlg.exec() != QDialog::Accepted) return;
+            QPainter p(&pr); p.drawImage(QRect(QPoint(0, 0), i.size().scaled(p.viewport().size(), Qt::KeepAspectRatio)), i); }, QKeySequence(QKeySequence::Print));
         auto *side = new QToolBar; addToolBar(Qt::LeftToolBarArea, side); side->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
         auto *group = new QActionGroup(this);
         struct T { const char *n, *s; };
@@ -133,8 +150,9 @@ public:
           {"ترقيم|Numbering|Numéros|Numeración|Нумерация", "<circle cx='12' cy='12' r='9'/><path d='M10 9l3-2v10'/>"},
           {"مستطيل|Rectangle|Rectangle|Rectángulo|Прямоугольник", "<rect x='4' y='6' width='16' height='12' rx='1'/>"},
           {"بيضوي|Ellipse|Ellipse|Elipse|Эллипс", "<ellipse cx='12' cy='12' rx='9' ry='7'/>"},
-          {"ممحاة|Eraser|Gomme|Borrador|Ластик", "<path d='M4 15L14 5l6 6-9 9H8zM9 10l6 6M12 20h9'/>"}};
-        for (int k = 0; k < 10; ++k) { auto *x = act(side, tools[k].n, tools[k].s, [this, k]{ view->tool = Tool(k); view->setDragMode(k ? QGraphicsView::NoDrag : QGraphicsView::RubberBandDrag); });
+          {"ممحاة|Eraser|Gomme|Borrador|Ластик", "<path d='M4 15L14 5l6 6-9 9H8zM9 10l6 6M12 20h9'/>"},
+          {"سهم منحني|Curved arrow|Flèche courbe|Flecha curva|Изогнутая стрелка", "<path d='M4 19C4 9 10 6 19 7M15 3l5 4-4 5'/>"}};
+        for (int k = 0; k < 11; ++k) { auto *x = act(side, tools[k].n, tools[k].s, [this, k]{ view->tool = Tool(k); view->setDragMode(k ? QGraphicsView::NoDrag : QGraphicsView::RubberBandDrag); });
             x->setCheckable(true); group->addAction(x); if (!k) x->setChecked(true); }
         side->addSeparator();
         act(side, "اللون|Color|Couleur|Color|Цвет", "<circle cx='12' cy='12' r='9'/><path d='M8 9h.1M12 7h.1M16 9h.1M8 14h.1'/>", [this]{ QColor c = QColorDialog::getColor(view->color, this); if (c.isValid()) view->color = c; });
