@@ -1,0 +1,22 @@
+name: Build Windows EXE
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          arch: win64_msvc2022_64
+      - run: cmake -B build -A x64
+      - run: cmake --build build --config Release
+      - run: |
+          mkdir dist
+          copy build\Release\TavrynexoScreenStudio.exe dist\
+          windeployqt --release --compiler-runtime dist\TavrynexoScreenStudio.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TavrynexoScreenStudio-win64
+          path: dist
+          
